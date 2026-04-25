@@ -27,7 +27,9 @@ import scribus
 paraStyles = {
     r'\p' : ('pRS',  'pAS'),
     r'\b' : ('pRS',  'pAS'), 
+    r'\nb' : ('pRS',  'pAS'), 
     r'\s1': ('s1RS', 's1AS'),
+    r'\s': ('s1RS', 's1AS'),
     r'\cl': ('s1RS', 's1AS'),
     r'\ms': ('msRS', 'msAS'),
     r'\ms1': ('msRS', 'msAS'),
@@ -432,9 +434,9 @@ def parse_usfm_to_story(usfm_text, script):
         # paragraph style
         style_name = pick_style(paraStyles, p['code'], script) or pick_style(paraStyles, FALLBACK_PARA_MARKER, script)
         
-        # New Rule: if paragraph is \p and starts with \v 1, use \m style (mRS/mAS)
-        # We check p['code'] against r'\p' specifically.
-        if p['code'] == r'\p' and p.get('first_verse_num') == '1':
+        # New Rule: if paragraph is \p or \nb and starts with \v 1, use \m style (mRS/mAS)
+        # We check p['code'] against r'\p' and r'\nb' specifically.
+        if p['code'] in (r'\p', r'\nb') and p.get('first_verse_num') == '1':
             m_style = pick_style(paraStyles, r'\m', script)
             if m_style:
                 style_name = m_style
