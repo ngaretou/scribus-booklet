@@ -12,7 +12,7 @@ The script has been tested on Windows and macOS
 </p>
 
 <p align="center">
-  <a href="https://fdn.al/gallery/booklet-training.html"><img src="https://fdn.al/gallery/booklet-training.png"></a>
+  <a href="https://fdn.al/scribus/booklet-training.html"><img src="https://fdn.al/scribus/booklet-training.png"></a>
   <br>
   <i>training video</i>
 </p>
