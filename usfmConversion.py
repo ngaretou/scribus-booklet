@@ -49,7 +49,16 @@ paraStyles = {
 
 charStyles = {
     r'\v': ('vRS', 'vAS'),
-    # Add other inline markers if you decide to style them.
+    # Add other inline markers without closing tags if you decide to style them.
+}
+
+# Paired/delimited character styles: \tag ... \tag*
+# Values are tuples: (RS_style, AS_style)
+pairedCharStyles = {
+    r'\bd':   ('bdRS',   'bdAS'),
+    r'\it':   ('itRS',   'itAS'),
+    r'\bdit': ('bditRS', 'bditAS'),
+    # Add more paired character markers here (e.g. r'\nd', r'\add', r'\wj', r'\qt').
 }
 
 # ---------------------------------------------------------------------------
@@ -91,15 +100,24 @@ SPACER_MARKERS = {r'\s1', r'\ms'}
 # Paragraph markers we explicitly support — longest first to avoid partial matches
 PARA_MARKERS = tuple(sorted((k.lstrip('\\') for k in paraStyles.keys()), key=len, reverse=True))
 
+# Paired character markers we explicitly support — longest first to avoid partial matches
+PAIRED_MARKERS = tuple(sorted((k.lstrip('\\') for k in pairedCharStyles.keys()), key=len, reverse=True))
+_PAIRED_ALT = '|'.join(map(re.escape, PAIRED_MARKERS))
+_PAIRED_OPEN_RE  = rf'(\\\+?(?P<copen>{_PAIRED_ALT})\s+)' if PAIRED_MARKERS else r'(?!x)x'
+_PAIRED_CLOSE_RE = rf'(\\\+?(?P<cclose>{_PAIRED_ALT})\*)' if PAIRED_MARKERS else r'(?!x)x'
+
 # Token scanner:
 #  - paragraph markers + trailing space   → start new logical paragraph
 #  - \c <digits>, \v <digits>             → keep digits (styled), delete marker + space
+#  - paired char markers (\bd ... \bd*)   → keep inner text (styled), delete markers
 #  - any other marker like \qs, \qs* etc. → dropped by generic branch
 RE_TOKENS = re.compile(
     r'''
     (\\(?P<pm>''' + '|'.join(map(re.escape, PARA_MARKERS)) + r''')\s)     # paragraph marker + space
   | (\\c\s+(?P<cnum>''' + DIGITS + r'''))                                  # chapter number
   | (\\v\s+(?P<vnum>''' + DIGITS + r'''))                                  # verse number
+  | ''' + _PAIRED_OPEN_RE + r'''                                           # paired char marker open
+  | ''' + _PAIRED_CLOSE_RE + r'''                                          # paired char marker close
   | (\\(?P<other>[A-Za-z0-9*]+))                                           # any other marker (drop)
     ''',
     re.X
@@ -232,7 +250,7 @@ def parse_usfm_to_story(usfm_text, script):
     """
     Returns (final_text, para_ranges, char_ranges)
       para_ranges: list of (start, length, para_style_name)
-      char_ranges: list of (start, length, char_style_name)
+      char_ranges: list of (start, length, char_style_name, is_digit_run)
     """
     # 0) Apply general replacements
     for old, new in generalReplacements.items():
@@ -252,11 +270,11 @@ def parse_usfm_to_story(usfm_text, script):
     t = RE_QS_UNWRAP.sub(lambda m: normalize_whitespace(m.group(1)), t)
 
     # 4) Walk the stream and build logical paragraphs
-    paragraphs = []  # each: {code:str, text:str, spans:[(start, length, charstyle)]}
+    paragraphs = []  # each: {code:str, text:str, spans:[(start, length, charstyle, is_digit)]}
     current_code = FALLBACK_PARA_MARKER  # default paragraph kind
     buf = []        # text buffer for current paragraph
-    spans = []      # local (start, length, charstyle)
-    spans = []      # local (start, length, charstyle)
+    spans = []      # local (start, length, charstyle, is_digit)
+    active_paired = []  # stack of (marker_code, start_offset, charstyle)
     has_verse = False # distinct flag for if this paragraph starts with a verse number
     first_verse_num = None
     
@@ -290,6 +308,30 @@ def parse_usfm_to_story(usfm_text, script):
         buf.append(flat)
         return start, len(flat)
 
+    def commit_paragraph():
+        para_text = ''.join(buf).strip()
+        if not para_text:
+            active_paired.clear()
+            return
+        max_len = len(para_text)
+        # Close any unclosed paired markers at the end of the paragraph
+        for _, start2, cs in active_paired:
+            if cs and max_len > start2:
+                spans.append((start2, max_len - start2, cs, False))
+        active_paired.clear()
+        clamped_spans = [
+            (s, min(s + ln, max_len) - s, cs, is_digit)
+            for s, ln, cs, is_digit in spans
+            if min(s + ln, max_len) > s
+        ]
+        paragraphs.append({
+            'code': current_code,
+            'text': para_text,
+            'spans': clamped_spans,
+            'has_verse': has_verse,
+            'first_verse_num': first_verse_num
+        })
+
     while True:
         m = RE_TOKENS.search(t, pos)
         seg = t[pos: m.start()] if m else t[pos:]
@@ -307,15 +349,7 @@ def parse_usfm_to_story(usfm_text, script):
 
         if m.group('pm'):  # paragraph marker matched (space not captured)
             # Commit previous paragraph if it has content
-            para_text = ''.join(buf).strip()
-            if para_text:
-                paragraphs.append({
-                    'code': current_code, 
-                    'text': para_text, 
-                    'spans': spans, 
-                    'has_verse': has_verse,
-                    'first_verse_num': first_verse_num
-                })
+            commit_paragraph()
 
             code = '\\' + m.group('pm')  # pm has no trailing space
 
@@ -348,7 +382,7 @@ def parse_usfm_to_story(usfm_text, script):
             start2, ln = append_text(digits)
             cs = pick_style(charStyles, r'\c', script)
             if cs:
-                spans.append((start2, ln, cs))
+                spans.append((start2, ln, cs, True))
             continue
 
         if m.group('vnum'):
@@ -378,7 +412,25 @@ def parse_usfm_to_story(usfm_text, script):
             strip_space_next_seg = True
             cs = pick_style(charStyles, r'\v', script)
             if cs:
-                spans.append((start2, ln, cs))
+                spans.append((start2, ln, cs, True))
+            continue
+
+        if m.group('copen'):
+            code = '\\' + m.group('copen')
+            cs = pick_style(pairedCharStyles, code, script)
+            start2 = sum(len(x) for x in buf)
+            active_paired.append((code, start2, cs))
+            continue
+
+        if m.group('cclose'):
+            code = '\\' + m.group('cclose')
+            for idx in range(len(active_paired) - 1, -1, -1):
+                if active_paired[idx][0] == code:
+                    _, start2, cs = active_paired.pop(idx)
+                    end2 = sum(len(x) for x in buf)
+                    if cs and end2 > start2:
+                        spans.append((start2, end2 - start2, cs, False))
+                    break
             continue
 
         if m.group('other'):
@@ -388,15 +440,7 @@ def parse_usfm_to_story(usfm_text, script):
             continue
 
     # Finish last paragraph
-    para_text = ''.join(buf).strip()
-    if para_text:
-        paragraphs.append({
-            'code': current_code, 
-            'text': para_text, 
-            'spans': spans, 
-            'has_verse': has_verse,
-            'first_verse_num': first_verse_num
-        })
+    commit_paragraph()
 
     # 5) Build final story text and absolute ranges
     final_text = []
@@ -453,8 +497,8 @@ def parse_usfm_to_story(usfm_text, script):
         para_ranges.append((start, len(text), style_name))
 
         # character spans (local -> absolute)
-        for ls, ln, cs in p['spans']:
-            char_ranges.append((start + ls, ln, cs))
+        for ls, ln, cs, is_digit in p['spans']:
+            char_ranges.append((start + ls, ln, cs, is_digit))
 
     return ''.join(final_text), para_ranges, char_ranges
 
@@ -518,8 +562,11 @@ def process_selected_story(frame, script):
             e += 1
         return (s, e - s)
 
-    for s, ln, cs in char_ranges:
-        s2, ln2 = adjust_to_digit_run(final_text, s, ln)
+    for s, ln, cs, is_digit in char_ranges:
+        if is_digit:
+            s2, ln2 = adjust_to_digit_run(final_text, s, ln)
+        else:
+            s2, ln2 = s, ln
         if ln2 > 0:
             apply_character_style(frame, s2, ln2, cs)
 
@@ -537,7 +584,7 @@ def process_selected_story(frame, script):
         "Finished converting USFM for the selected story.",
         "",
         f"Paragraphs styled: {len(para_ranges)}",
-        f"Chapter/Verse runs styled: {len(char_ranges)}",
+        f"Character runs styled: {len(char_ranges)}",
     ]
     safe_message_box("USFM → Styles", "\n".join(msg), icon=scribus.ICON_INFORMATION)
 
